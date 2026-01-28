@@ -26,7 +26,33 @@
  * @packageDocumentation
  */
 
-// Core exports
+// ============================================================================
+// EASY ROUTES - Start Here!
+// ============================================================================
+// Simple DeFi for agents and humans. Pick a route, swap.
+export {
+  EASY_ROUTES,
+  ASSETS,
+  listEasyRoutes,
+  getRoute,
+  findRoute,
+  routesForAsset,
+  routesFrom,
+  routesTo,
+  getRoutesSummary,
+} from './easy-routes';
+export type {
+  EasyRouteName,
+  EasyRoute,
+  AssetName,
+  Asset,
+  EasySwapRequest,
+  EasyQuoteResponse,
+} from './easy-routes';
+
+// ============================================================================
+// CORE SDK
+// ============================================================================
 export * from './types';
 export * from './config';
 export * from './errors';

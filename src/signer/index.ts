@@ -1,7 +1,17 @@
-/**
- * Signer exports
- * @module signer
- */
+export {
+  VultisigRujiraProvider,
+  createMockSigner,
+  isVultisigVault,
+} from './vultisig-provider';
 
-export { VultisigRujiraProvider, createMockSigner } from './vultisig-provider';
-export type { RujiraSigner, VultisigVault, ExtendedAccountData } from './types';
+export type {
+  RujiraSigner,
+  VultisigVault,
+  ExtendedAccountData,
+  VultisigChain,
+  VultisigSignature,
+  KeysignPayload,
+  SignDirectInput,
+  SigningPayload,
+  SigningResult,
+} from './types';

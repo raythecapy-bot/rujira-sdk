@@ -4,6 +4,7 @@
  */
 
 import { Coin } from '@cosmjs/proto-signing';
+import { fromBech32 } from '@cosmjs/encoding';
 import type { RujiraClient } from '../client';
 import { RujiraError, RujiraErrorCode } from '../errors';
 import { getAssetInfo } from '../config';
@@ -14,7 +15,10 @@ import type {
   SwapOptions,
   SwapResult,
   FinExecuteMsg,
+  OrderBook,
 } from '../types';
+import { QuoteCache, type QuoteCacheOptions } from '../utils/cache';
+import { EASY_ROUTES, type EasySwapRequest, type EasyRouteName } from '../easy-routes';
 
 /**
  * Swap module for executing market swaps on Rujira DEX
@@ -39,18 +43,102 @@ import type {
  * console.log(`TX Hash: ${result.txHash}`);
  * ```
  */
+/**
+ * Options for RujiraSwap module
+ */
+export interface RujiraSwapOptions {
+  /** Quote cache options */
+  cache?: QuoteCacheOptions | false;
+}
+
 export class RujiraSwap {
-  constructor(private readonly client: RujiraClient) {}
+  private readonly quoteCache: QuoteCache<SwapQuote> | null;
+
+  constructor(
+    private readonly client: RujiraClient,
+    options: RujiraSwapOptions = {}
+  ) {
+    // Initialize cache (enabled by default)
+    if (options.cache === false) {
+      this.quoteCache = null;
+    } else {
+      this.quoteCache = new QuoteCache<SwapQuote>(options.cache);
+    }
+  }
+
+  /**
+   * Clear the quote cache
+   */
+  clearCache(): void {
+    this.quoteCache?.clear();
+  }
+
+  /**
+   * Get cache statistics
+   */
+  getCacheStats(): { size: number; maxSize: number; ttlMs: number } | null {
+    return this.quoteCache?.stats() ?? null;
+  }
 
   /**
    * Get a swap quote
-   * 
+   *
+   * Quotes are cached for efficiency. Use `clearCache()` to force fresh quotes.
+   *
    * @param params - Quote parameters
+   * @param options - Quote options (skipCache, maxStalenessMs)
    * @returns Swap quote with expected output and fees
    */
-  async getQuote(params: QuoteParams): Promise<SwapQuote> {
+  async getQuote(
+    params: QuoteParams,
+    options: { skipCache?: boolean; maxStalenessMs?: number } | boolean = false
+  ): Promise<SwapQuote> {
+    // Handle backward compatibility (boolean skipCache)
+    const skipCache = typeof options === 'boolean' ? options : options.skipCache ?? false;
+    const maxStalenessMs = typeof options === 'boolean' ? undefined : options.maxStalenessMs;
+
     // Validate params
     this.validateQuoteParams(params);
+
+    // Validate destination address if provided
+    if (params.destination) {
+      this.validateAddress(params.destination);
+    }
+
+    // Check cache first (unless skipped)
+    if (!skipCache && this.quoteCache) {
+      const cached = this.quoteCache.get(
+        params.fromAsset,
+        params.toAsset,
+        params.amount
+      );
+      if (cached) {
+        // Check expiry
+        if (Date.now() >= cached.expiresAt) {
+          // Expired - will fetch fresh
+        } else if (maxStalenessMs !== undefined && cached.cachedAt) {
+          // Check staleness against user-specified threshold
+          const age = Date.now() - cached.cachedAt;
+          if (age <= maxStalenessMs) {
+            return cached;
+          }
+          // Too stale for user's requirements - fetch fresh
+        } else {
+          // Return cached quote (add warning if it's getting stale)
+          const age = cached.cachedAt ? Date.now() - cached.cachedAt : 0;
+          if (age > 5000) {
+            // Warn if over 5 seconds old
+            return {
+              ...cached,
+              warning: cached.warning
+                ? cached.warning
+                : `Quote is ${Math.round(age / 1000)}s old. Consider refreshing for volatile markets.`,
+            };
+          }
+          return cached;
+        }
+      }
+    }
 
     // Get asset info
     const fromAssetInfo = getAssetInfo(params.fromAsset);
@@ -73,12 +161,11 @@ export class RujiraSwap {
     // Find the FIN contract for this pair
     const contractAddress = await this.findContract(params.fromAsset, params.toAsset);
 
-    // Simulate the swap
-    const simulation = await this.client.simulateSwap(
-      contractAddress,
-      fromAssetInfo.denom,
-      params.amount
-    );
+    // Simulate the swap and fetch orderbook in parallel
+    const [simulation, orderbook] = await Promise.all([
+      this.client.simulateSwap(contractAddress, fromAssetInfo.denom, params.amount),
+      this.client.orderbook.getOrderBook(contractAddress).catch(() => null),
+    ]);
 
     // Calculate slippage
     const slippageBps = params.slippageBps ?? this.client.config.defaultSlippageBps;
@@ -91,8 +178,17 @@ export class RujiraSwap {
       ? (inputAmount * BigInt(1e8) / outputAmount).toString()
       : '0';
 
-    // Estimate price impact (simplified - real implementation would use order book)
-    const priceImpact = this.estimatePriceImpact(params.amount, simulation.returned);
+    // Calculate real price impact using orderbook data
+    const priceImpact = this.calculatePriceImpact(
+      params.amount,
+      simulation.returned,
+      orderbook
+    );
+
+    // Check if price impact was estimated (orderbook unavailable)
+    const priceImpactEstimated = !orderbook ||
+      !orderbook.bids[0]?.price ||
+      !orderbook.asks[0]?.price;
 
     // Build quote
     const quote: SwapQuote = {
@@ -110,26 +206,50 @@ export class RujiraSwap {
       contractAddress,
       expiresAt: Date.now() + 30000, // 30 second expiry
       quoteId: generateQuoteId(),
+      cachedAt: Date.now(),
+      warning: priceImpactEstimated
+        ? 'Price impact is estimated - orderbook data unavailable. Actual slippage may differ.'
+        : undefined,
     };
+
+    // Cache the quote
+    if (this.quoteCache) {
+      this.quoteCache.set(
+        params.fromAsset,
+        params.toAsset,
+        params.amount,
+        quote
+      );
+    }
 
     return quote;
   }
 
   /**
    * Execute a swap using a quote
-   * 
+   *
    * @param quote - Quote from getQuote()
    * @param options - Execution options
    * @returns Swap result with transaction hash
    */
   async execute(quote: SwapQuote, options: SwapOptions = {}): Promise<SwapResult> {
-    // Check quote expiry
-    if (Date.now() > quote.expiresAt) {
+    // Check quote expiry with 5 second safety buffer
+    // This prevents race conditions where quote expires between check and execution
+    const EXPIRY_SAFETY_BUFFER_MS = 5000;
+    const effectiveExpiry = quote.expiresAt - EXPIRY_SAFETY_BUFFER_MS;
+    
+    if (Date.now() > effectiveExpiry) {
+      const isActuallyExpired = Date.now() > quote.expiresAt;
       throw new RujiraError(
         RujiraErrorCode.QUOTE_EXPIRED,
-        'Quote has expired. Please get a new quote.'
+        isActuallyExpired 
+          ? 'Quote has expired. Please get a new quote.'
+          : 'Quote is about to expire (within 5s safety buffer). Please get a new quote to ensure execution completes.'
       );
     }
+
+    // Validate balance before proceeding
+    await this.validateBalance(quote.params.fromAsset, quote.params.amount);
 
     // Get asset info for denom
     const fromAssetInfo = getAssetInfo(quote.params.fromAsset);
@@ -238,18 +358,198 @@ export class RujiraSwap {
 
   /**
    * Build a Layer 1 deposit memo for swapping from external chains
-   * 
+   *
    * @param params - Swap parameters
    * @returns Memo string for L1 deposit
    */
   async buildL1Memo(params: QuoteParams): Promise<string> {
     const { contractAddress, msg } = await this.buildTransaction(params);
-    
+
     // Encode message as base64
     const msgBase64 = Buffer.from(JSON.stringify(msg)).toString('base64');
-    
+
     // Format: x:{contract}:{base64_msg}
     return `x:${contractAddress}:${msgBase64}`;
+  }
+
+  /**
+   * Execute a swap using EasySwapRequest - designed for AI agents
+   *
+   * This is the simplest way to execute a swap. Provide a route name
+   * or direct from/to assets, and the method handles everything.
+   *
+   * @param request - Easy swap request
+   * @returns Swap result with transaction hash
+   *
+   * @example
+   * ```typescript
+   * // Using a route name
+   * const result = await client.swap.easySwap({
+   *   route: 'RUNE_TO_USDC',
+   *   amount: '100000000', // 1 RUNE
+   *   destination: 'thor1abc...',
+   *   maxSlippagePercent: 1,
+   * });
+   *
+   * // Using direct assets
+   * const result = await client.swap.easySwap({
+   *   from: 'THOR.RUNE',
+   *   to: 'BTC.BTC',
+   *   amount: '100000000',
+   *   destination: 'thor1abc...',
+   * });
+   * ```
+   */
+  async easySwap(request: EasySwapRequest): Promise<SwapResult> {
+    // Validate destination address first (fail fast)
+    this.validateAddress(request.destination);
+
+    // Resolve from/to assets
+    let fromAsset: string;
+    let toAsset: string;
+
+    if (request.route) {
+      // Resolve from EASY_ROUTES
+      const route = EASY_ROUTES[request.route];
+      if (!route) {
+        throw new RujiraError(
+          RujiraErrorCode.INVALID_PAIR,
+          `Unknown easy route: ${request.route}. Use listEasyRoutes() to see available routes.`
+        );
+      }
+      fromAsset = route.from;
+      toAsset = route.to;
+    } else if (request.from && request.to) {
+      // Use direct assets
+      fromAsset = request.from;
+      toAsset = request.to;
+    } else {
+      throw new RujiraError(
+        RujiraErrorCode.INVALID_PAIR,
+        'EasySwapRequest must specify either route or both from and to'
+      );
+    }
+
+    // Validate balance early (fail fast before quote)
+    await this.validateBalance(fromAsset, request.amount);
+
+    // Convert maxSlippagePercent to slippageBps (1% = 100 bps)
+    const slippageBps = request.maxSlippagePercent !== undefined
+      ? Math.round(request.maxSlippagePercent * 100)
+      : undefined;
+
+    // Build quote params
+    const quoteParams: QuoteParams = {
+      fromAsset,
+      toAsset,
+      amount: request.amount,
+      destination: request.destination,
+      slippageBps,
+    };
+
+    // Get quote and execute in one call
+    const quote = await this.getQuote(quoteParams);
+    // Note: execute() will re-validate balance but that's a minor overhead
+    // for extra safety in case market conditions changed
+    return this.execute(quote);
+  }
+
+  // ============================================================================
+  // BATCH OPERATIONS (for AI agents)
+  // ============================================================================
+
+  /**
+   * Get quotes for multiple routes in parallel
+   *
+   * This is optimized for AI agents that need to compare multiple swap options.
+   * Failed quotes return null instead of throwing, so you can process partial results.
+   *
+   * @param routes - Array of route names to quote
+   * @param amount - Amount to quote (same for all routes)
+   * @param destination - Optional destination address
+   * @returns Map of route name to quote (null if quote failed)
+   *
+   * @example
+   * ```typescript
+   * const quotes = await client.swap.batchGetQuotes(
+   *   ['RUNE_TO_USDC', 'RUNE_TO_BTC', 'RUNE_TO_ETH'],
+   *   '100000000',
+   * );
+   *
+   * for (const [route, quote] of quotes) {
+   *   if (quote) {
+   *     console.log(`${route}: ${quote.expectedOutput}`);
+   *   }
+   * }
+   * ```
+   */
+  async batchGetQuotes(
+    routes: EasyRouteName[],
+    amount: string,
+    destination?: string
+  ): Promise<Map<EasyRouteName, SwapQuote | null>> {
+    // Execute all quotes in parallel
+    const results = await Promise.all(
+      routes.map(async (routeName) => {
+        try {
+          const route = EASY_ROUTES[routeName];
+          if (!route) {
+            return { routeName, quote: null };
+          }
+
+          const quote = await this.getQuote({
+            fromAsset: route.from,
+            toAsset: route.to,
+            amount,
+            destination,
+          });
+
+          return { routeName, quote };
+        } catch {
+          // On error, return null for this route
+          return { routeName, quote: null };
+        }
+      })
+    );
+
+    // Build result map
+    const resultMap = new Map<EasyRouteName, SwapQuote | null>();
+    for (const { routeName, quote } of results) {
+      resultMap.set(routeName, quote);
+    }
+
+    return resultMap;
+  }
+
+  /**
+   * Get quotes for ALL available easy routes
+   *
+   * Convenience method that quotes every route in EASY_ROUTES.
+   * Useful for agents exploring all swap options.
+   *
+   * @param amount - Amount to quote
+   * @param destination - Optional destination address
+   * @returns Map of all routes to their quotes
+   *
+   * @example
+   * ```typescript
+   * const allQuotes = await client.swap.getAllRouteQuotes('100000000');
+   *
+   * // Find best output for USDC
+   * const usdcRoutes = [...allQuotes.entries()]
+   *   .filter(([route]) => route.includes('USDC'))
+   *   .filter(([, quote]) => quote !== null)
+   *   .sort((a, b) =>
+   *     BigInt(b[1]!.expectedOutput) - BigInt(a[1]!.expectedOutput)
+   *   );
+   * ```
+   */
+  async getAllRouteQuotes(
+    amount: string,
+    destination?: string
+  ): Promise<Map<EasyRouteName, SwapQuote | null>> {
+    const allRoutes = Object.keys(EASY_ROUTES) as EasyRouteName[];
+    return this.batchGetQuotes(allRoutes, amount, destination);
   }
 
   // ============================================================================
@@ -333,11 +633,187 @@ export class RujiraSwap {
   }
 
   /**
-   * Estimate price impact
+   * Calculate real price impact using orderbook data
+   *
+   * Formula: ((execution_price - mid_price) / mid_price) * 100
+   *
+   * @param inputAmount - Input amount in base units
+   * @param outputAmount - Output amount from simulation
+   * @param orderbook - Orderbook data (optional, may be null)
+   * @returns Price impact as percentage string
    */
-  private estimatePriceImpact(_input: string, _output: string): string {
-    // Simplified implementation
-    // Real implementation would compare against order book depth
-    return '0.1'; // Placeholder
+  private calculatePriceImpact(
+    inputAmount: string,
+    outputAmount: string,
+    orderbook: OrderBook | null
+  ): string {
+    // If no orderbook data, estimate based on swap size
+    if (!orderbook) {
+      return this.estimatePriceImpactWithoutOrderbook(inputAmount, outputAmount);
+    }
+
+    // Need both bids and asks to calculate mid price
+    const bestBid = orderbook.bids[0]?.price;
+    const bestAsk = orderbook.asks[0]?.price;
+
+    if (!bestBid || !bestAsk) {
+      // Empty or one-sided orderbook - use estimate
+      return this.estimatePriceImpactWithoutOrderbook(inputAmount, outputAmount);
+    }
+
+    const bidPrice = parseFloat(bestBid);
+    const askPrice = parseFloat(bestAsk);
+
+    if (bidPrice <= 0 || askPrice <= 0) {
+      return '0';
+    }
+
+    // Calculate mid price
+    const midPrice = (bidPrice + askPrice) / 2;
+
+    // Calculate execution price from swap amounts
+    // execution_price = input / output (for buying) or output / input (for selling)
+    const input = parseFloat(inputAmount);
+    const output = parseFloat(outputAmount);
+
+    if (input <= 0 || output <= 0) {
+      return '0';
+    }
+
+    // Assume this is a sell (input -> output), so execution_price = output / input
+    const executionPrice = output / input;
+
+    // Price impact = ((execution_price - mid_price) / mid_price) * 100
+    // Negative means you're getting less than mid price (expected for sells)
+    const impact = Math.abs(((executionPrice - midPrice) / midPrice) * 100);
+
+    // Handle thin liquidity - warn if impact is very high
+    if (impact > 50) {
+      // Cap at reasonable value for extremely thin liquidity
+      return '50.00';
+    }
+
+    return impact.toFixed(4);
+  }
+
+  /**
+   * Estimate price impact when orderbook is not available
+   * Uses conservative estimate since actual impact is unknown
+   *
+   * Returns 2% as a conservative default - actual impact could be
+   * higher or lower depending on market depth.
+   */
+  private estimatePriceImpactWithoutOrderbook(
+    _inputAmount: string,
+    _outputAmount: string
+  ): string {
+    // Conservative estimate: 2% when orderbook unavailable
+    // This is intentionally higher than typical to encourage users
+    // to verify conditions before executing large swaps
+    return '2.0';
+  }
+
+  /**
+   * Validate destination address format with full bech32 checksum verification
+   *
+   * @param address - Address to validate
+   * @throws RujiraError with INVALID_ADDRESS if format is invalid or checksum fails
+   */
+  private validateAddress(address: string): void {
+    if (!address || typeof address !== 'string') {
+      throw new RujiraError(
+        RujiraErrorCode.INVALID_ADDRESS,
+        'Destination address is required'
+      );
+    }
+
+    const trimmed = address.trim();
+
+    // Check prefix (thor1 for mainnet, sthor1 for stagenet)
+    if (!trimmed.startsWith('thor1') && !trimmed.startsWith('sthor1')) {
+      throw new RujiraError(
+        RujiraErrorCode.INVALID_ADDRESS,
+        `Invalid destination address format: must start with 'thor1' or 'sthor1'. Got: ${address.substring(0, 10)}...`
+      );
+    }
+
+    // Use fromBech32 for full validation including checksum verification
+    try {
+      const decoded = fromBech32(trimmed);
+      
+      // Verify the prefix matches expected values
+      if (decoded.prefix !== 'thor' && decoded.prefix !== 'sthor') {
+        throw new RujiraError(
+          RujiraErrorCode.INVALID_ADDRESS,
+          `Invalid address prefix: expected 'thor' or 'sthor', got '${decoded.prefix}'`
+        );
+      }
+      
+      // Verify data length (20 bytes for standard addresses, 32 for contracts)
+      if (decoded.data.length !== 20 && decoded.data.length !== 32) {
+        throw new RujiraError(
+          RujiraErrorCode.INVALID_ADDRESS,
+          `Invalid address data length: expected 20 or 32 bytes, got ${decoded.data.length}`
+        );
+      }
+    } catch (error) {
+      // If it's already a RujiraError, rethrow
+      if (error instanceof RujiraError) {
+        throw error;
+      }
+      
+      // fromBech32 throws on invalid checksum or format
+      throw new RujiraError(
+        RujiraErrorCode.INVALID_ADDRESS,
+        `Invalid bech32 address: ${error instanceof Error ? error.message : 'checksum verification failed'}`
+      );
+    }
+  }
+
+  /**
+   * Validate user has sufficient balance for a swap
+   *
+   * @param fromAsset - Asset identifier (e.g., "THOR.RUNE")
+   * @param amount - Amount required in base units
+   * @throws RujiraError with INSUFFICIENT_BALANCE if balance is too low
+   */
+  private async validateBalance(fromAsset: string, amount: string): Promise<void> {
+    // Get asset info for denom
+    const assetInfo = getAssetInfo(fromAsset);
+    if (!assetInfo) {
+      throw new RujiraError(
+        RujiraErrorCode.INVALID_ASSET,
+        `Unknown asset: ${fromAsset}`
+      );
+    }
+
+    // Extract ticker from asset string (e.g., "THOR.RUNE" -> "RUNE")
+    const ticker = fromAsset.includes('.')
+      ? fromAsset.split('.')[1]?.split('-')[0] || fromAsset
+      : fromAsset;
+
+    // Get user address
+    const address = await this.client.getAddress();
+
+    // Query balance
+    const balance = await this.client.getBalance(address, assetInfo.denom);
+
+    // Compare
+    const required = BigInt(amount);
+    const available = BigInt(balance.amount || '0');
+
+    if (available < required) {
+      throw new RujiraError(
+        RujiraErrorCode.INSUFFICIENT_BALANCE,
+        `Insufficient ${ticker} balance. Required: ${amount}, Available: ${balance.amount}`,
+        {
+          asset: fromAsset,
+          denom: assetInfo.denom,
+          required: amount,
+          available: balance.amount,
+          shortfall: (required - available).toString(),
+        }
+      );
+    }
   }
 }

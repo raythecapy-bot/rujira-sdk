@@ -4,9 +4,66 @@ TypeScript SDK for integrating Vultisig with [Rujira DEX](https://rujira.network
 
 > ⚠️ **Alpha** - API may change. Not yet published to npm.
 
+## Easy Swap Routes
+
+**For agents and humans — just pick a route and swap.**
+
+| Route | From → To | Time |
+|-------|-----------|------|
+| `RUNE_TO_USDC` | RUNE → USDC | ~30s |
+| `USDC_TO_RUNE` | USDC → RUNE | ~30s |
+| `RUNE_TO_BTC` | RUNE → Bitcoin | ~10-60min |
+| `BTC_TO_RUNE` | Bitcoin → RUNE | ~10-60min |
+| `RUNE_TO_ETH` | RUNE → Ethereum | ~30s |
+| `ETH_TO_RUNE` | Ethereum → RUNE | ~30s |
+| `BTC_TO_USDC` | Bitcoin → USDC | ~10-60min |
+| `USDC_TO_BTC` | USDC → Bitcoin | ~10-60min |
+| `ETH_TO_USDC` | ETH → USDC | ~30s |
+| `USDC_TO_ETH` | USDC → ETH | ~30s |
+| `BTC_TO_ETH` | Bitcoin → ETH | ~10-60min |
+| `ETH_TO_BTC` | ETH → Bitcoin | ~10-60min |
+
+```typescript
+import { EASY_ROUTES, RujiraClient } from '@vultisig/rujira';
+
+const client = new RujiraClient({ network: 'mainnet' });
+await client.connect();
+
+// Pick a route, get a quote
+const route = EASY_ROUTES.RUNE_TO_USDC;
+const quote = await client.swap.getQuote({
+  fromAsset: route.from,
+  toAsset: route.to,
+  amount: '10000000000' // 100 RUNE
+});
+
+console.log(`100 RUNE → ${quote.expectedOutput} USDC`);
+```
+
+### Helper Functions
+
+```typescript
+import { listEasyRoutes, findRoute, routesFrom, ASSETS } from '@vultisig/rujira';
+
+// List all routes (great for agents)
+const routes = listEasyRoutes();
+
+// Find a specific route
+const route = findRoute('THOR.RUNE', 'ETH.ETH');
+
+// Get all routes from an asset
+const fromBtc = routesFrom(ASSETS.BTC);
+
+// Use asset shortcuts to avoid typos
+console.log(ASSETS.USDC); // 'ETH.USDC-0XA0B86991...'
+```
+
+---
+
 ## Features
 
-- 🔍 **Auto-discovery** - Finds all FIN contracts automatically (no manual config)
+- 🎯 **Easy Routes** - Pre-configured swaps for common pairs
+- 🔍 **Auto-discovery** - Finds all FIN contracts automatically
 - 💱 **Swap module** - Quote and execute market swaps
 - 📊 **Orderbook access** - Query live order books
 - 🔐 **Vultisig integration** - MPC signing via VultisigRujiraProvider

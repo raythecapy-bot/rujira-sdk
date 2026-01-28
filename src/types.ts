@@ -103,6 +103,10 @@ export interface SwapQuote {
   expiresAt: number;
   /** Unique quote ID for tracking */
   quoteId: string;
+  /** When this quote was created/cached (for staleness checks) */
+  cachedAt?: number;
+  /** Warning message if any (e.g., stale cache, estimated price impact) */
+  warning?: string;
 }
 
 // ============================================================================

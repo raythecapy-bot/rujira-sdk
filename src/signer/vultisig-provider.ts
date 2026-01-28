@@ -1,183 +1,166 @@
-/**
- * Vultisig signer adapter for Rujira SDK
- * @module signer/vultisig-provider
- */
-
-import type { 
-  AccountData, 
+import type {
+  AccountData,
   DirectSignResponse,
   OfflineDirectSigner
 } from '@cosmjs/proto-signing';
-import type { RujiraSigner, VultisigVault } from './types';
+import type { RujiraSigner, VultisigVault, KeysignPayload, VultisigSignature } from './types';
 
-// SignDoc type from proto-signing
 type SignDoc = Parameters<OfflineDirectSigner['signDirect']>[1];
 
-/**
- * Adapts Vultisig vault signing to CosmJS OfflineDirectSigner interface
- * 
- * This allows using a Vultisig vault as a signer for CosmWasm transactions
- * on THORChain/Rujira.
- * 
- * @example
- * ```typescript
- * import { VultisigSDK } from '@vultisig/sdk';
- * import { VultisigRujiraProvider, RujiraClient } from '@vultisig/rujira';
- * 
- * // Initialize Vultisig SDK and get vault
- * const sdk = new VultisigSDK({ ... });
- * const vault = await sdk.getVault();
- * 
- * // Create provider
- * const signer = new VultisigRujiraProvider(vault);
- * 
- * // Use with Rujira client
- * const client = new RujiraClient({
- *   network: 'mainnet',
- *   signer,
- * });
- * ```
- */
+const THORCHAIN_CONFIG = {
+  chain: 'THORChain' as const,
+  ticker: 'RUNE',
+  decimals: 8,
+};
+
 export class VultisigRujiraProvider implements RujiraSigner {
   private readonly vault: VultisigVault;
   private readonly chainId: string;
   private cachedAddress: string | null = null;
-  private cachedPubKey: Uint8Array | null = null;
 
-  /**
-   * Create a new Vultisig Rujira provider
-   * 
-   * @param vault - Vultisig vault instance
-   * @param chainId - THORChain chain ID (default: mainnet)
-   */
-  constructor(
-    vault: VultisigVault,
-    chainId = 'thorchain-1'
-  ) {
+  constructor(vault: VultisigVault, chainId = 'thorchain-1') {
     this.vault = vault;
     this.chainId = chainId;
   }
 
-  /**
-   * Get accounts that this signer can sign for
-   * 
-   * Returns the THORChain account derived from the Vultisig vault.
-   */
   async getAccounts(): Promise<readonly AccountData[]> {
     const address = await this.getAddress();
-    const pubkey = await this.getPublicKey();
-
-    return [{
-      address,
-      pubkey,
-      algo: 'secp256k1',
-    }];
+    const pubkey = this.getPublicKeyBytes();
+    return [{ address, pubkey, algo: 'secp256k1' }];
   }
 
-  /**
-   * Sign a transaction using signDirect (Protobuf encoding)
-   * 
-   * This method is called by CosmJS when building and signing transactions.
-   * It delegates to the Vultisig vault's signDirect method.
-   * 
-   * @param signerAddress - Address that should sign
-   * @param signDoc - Transaction document to sign
-   */
-  async signDirect(
-    signerAddress: string,
-    signDoc: SignDoc
-  ): Promise<DirectSignResponse> {
-    // Verify the signer address matches our vault
+  async signDirect(signerAddress: string, signDoc: SignDoc): Promise<DirectSignResponse> {
     const ourAddress = await this.getAddress();
     if (signerAddress !== ourAddress) {
-      throw new Error(
-        `Signer address mismatch: expected ${ourAddress}, got ${signerAddress}`
-      );
+      throw new Error(`Signer address mismatch: expected ${ourAddress}, got ${signerAddress}`);
     }
-
-    // Verify chain ID
     if (signDoc.chainId !== this.chainId) {
-      throw new Error(
-        `Chain ID mismatch: expected ${this.chainId}, got ${signDoc.chainId}`
-      );
+      throw new Error(`Chain ID mismatch: expected ${this.chainId}, got ${signDoc.chainId}`);
     }
 
-    // Call Vultisig signing
-    const result = await this.vault.signDirect({
-      chainId: this.chainId,
-      signerAddress,
-      bodyBytes: signDoc.bodyBytes,
-      authInfoBytes: signDoc.authInfoBytes,
+    const keysignPayload = await this.vault.prepareSignDirectTx({
+      chain: THORCHAIN_CONFIG.chain,
+      coin: {
+        chain: THORCHAIN_CONFIG.chain,
+        address: ourAddress,
+        decimals: THORCHAIN_CONFIG.decimals,
+        ticker: THORCHAIN_CONFIG.ticker,
+      },
+      bodyBytes: this.uint8ArrayToBase64(signDoc.bodyBytes),
+      authInfoBytes: this.uint8ArrayToBase64(signDoc.authInfoBytes),
+      chainId: signDoc.chainId,
       accountNumber: signDoc.accountNumber.toString(),
     });
 
-    // Get public key for response
-    const pubKey = await this.getPublicKey();
+    const messageHashes = await this.vault.extractMessageHashes(keysignPayload);
+    const signature = await this.vault.sign({
+      transaction: keysignPayload,
+      chain: THORCHAIN_CONFIG.chain,
+      messageHashes,
+    });
 
-    // Build the response in the format CosmJS expects
-    const response: DirectSignResponse = {
+    // Validate signature format before using
+    this.validateSignature(signature);
+
+    const pubKey = this.getPublicKeyBytes();
+    return {
       signed: signDoc,
       signature: {
         pub_key: {
           type: 'tendermint/PubKeySecp256k1',
           value: Buffer.from(pubKey).toString('base64'),
         },
-        signature: this.hexToBase64(result.signature),
+        signature: this.hexToBase64(signature.signature),
       },
     };
-    return response;
   }
 
   /**
-   * Get the THORChain address for this vault
+   * Validate signature format and length
+   * @throws Error if signature is malformed
    */
+  private validateSignature(signature: VultisigSignature): void {
+    if (!signature || typeof signature !== 'object') {
+      throw new Error('Invalid signature: expected object, got ' + typeof signature);
+    }
+
+    if (!signature.signature || typeof signature.signature !== 'string') {
+      throw new Error('Invalid signature: missing or invalid signature field');
+    }
+
+    const sig = signature.signature;
+    
+    // Check hex format (with optional 0x prefix)
+    const hexRegex = /^(0x)?[0-9a-fA-F]+$/;
+    if (!hexRegex.test(sig)) {
+      throw new Error('Invalid signature format: expected hex string');
+    }
+
+    // Remove 0x prefix for length check
+    const cleanSig = sig.startsWith('0x') ? sig.slice(2) : sig;
+    
+    // ECDSA secp256k1 signatures are 64 bytes (128 hex chars) for r+s
+    // or 65 bytes (130 hex chars) if v (recovery id) is included
+    if (cleanSig.length !== 128 && cleanSig.length !== 130) {
+      throw new Error(
+        `Invalid signature length: expected 128 or 130 hex chars (64-65 bytes), got ${cleanSig.length} chars`
+      );
+    }
+  }
+
   async getAddress(): Promise<string> {
     if (this.cachedAddress === null) {
-      this.cachedAddress = await this.vault.address('THORChain');
+      this.cachedAddress = await this.vault.address(THORCHAIN_CONFIG.chain);
     }
     return this.cachedAddress;
   }
 
-  /**
-   * Get the public key bytes
-   */
-  async getPublicKey(): Promise<Uint8Array> {
-    if (!this.cachedPubKey) {
-      const hexPubKey = await this.vault.getPublicKey('THORChain');
-      this.cachedPubKey = this.hexToBytes(hexPubKey);
-    }
-    return this.cachedPubKey;
+  getPublicKeyBytes(): Uint8Array {
+    return this.hexToBytes(this.vault.publicKeys.ecdsa);
   }
 
-  /**
-   * Get the public key as hex string
-   */
-  async getPublicKeyHex(): Promise<string> {
-    return this.vault.getPublicKey('THORChain');
+  getPublicKeyHex(): string {
+    return this.vault.publicKeys.ecdsa;
   }
 
-  /**
-   * Get the chain ID this provider is configured for
-   */
   getChainId(): string {
     return this.chainId;
   }
 
-  /**
-   * Clear cached values (call if vault changes)
-   */
   clearCache(): void {
     this.cachedAddress = null;
-    this.cachedPubKey = null;
   }
 
-  // ============================================================================
-  // UTILITIES
-  // ============================================================================
+  async signAndBroadcast(signDoc: SignDoc): Promise<string> {
+    const address = await this.getAddress();
+    const keysignPayload = await this.vault.prepareSignDirectTx({
+      chain: THORCHAIN_CONFIG.chain,
+      coin: {
+        chain: THORCHAIN_CONFIG.chain,
+        address,
+        decimals: THORCHAIN_CONFIG.decimals,
+        ticker: THORCHAIN_CONFIG.ticker,
+      },
+      bodyBytes: this.uint8ArrayToBase64(signDoc.bodyBytes),
+      authInfoBytes: this.uint8ArrayToBase64(signDoc.authInfoBytes),
+      chainId: signDoc.chainId,
+      accountNumber: signDoc.accountNumber.toString(),
+    });
 
-  /**
-   * Convert hex string to Uint8Array
-   */
+    const messageHashes = await this.vault.extractMessageHashes(keysignPayload);
+    const signature = await this.vault.sign({
+      transaction: keysignPayload,
+      chain: THORCHAIN_CONFIG.chain,
+      messageHashes,
+    });
+
+    return this.vault.broadcastTx({
+      chain: THORCHAIN_CONFIG.chain,
+      keysignPayload,
+      signature,
+    });
+  }
+
   private hexToBytes(hex: string): Uint8Array {
     const cleanHex = hex.startsWith('0x') ? hex.slice(2) : hex;
     const bytes = new Uint8Array(cleanHex.length / 2);
@@ -187,40 +170,40 @@ export class VultisigRujiraProvider implements RujiraSigner {
     return bytes;
   }
 
-  /**
-   * Convert hex string to base64
-   */
   private hexToBase64(hex: string): string {
-    const bytes = this.hexToBytes(hex);
-    return Buffer.from(bytes).toString('base64');
+    return Buffer.from(this.hexToBytes(hex)).toString('base64');
   }
 
+  private uint8ArrayToBase64(bytes: Uint8Array): string {
+    return Buffer.from(bytes).toString('base64');
+  }
 }
 
-/**
- * Create a mock signer for testing (read-only, cannot sign)
- * 
- * @param address - Address to use
- * @param pubKeyHex - Public key in hex (optional)
- */
-export function createMockSigner(
-  address: string,
-  pubKeyHex?: string
-): RujiraSigner {
-  const pubKey = pubKeyHex 
-    ? new Uint8Array(Buffer.from(pubKeyHex, 'hex'))
-    : new Uint8Array(33); // Empty compressed pubkey
+export function createMockSigner(address: string, pubKeyHex?: string): RujiraSigner {
+  const pubKey = pubKeyHex
+    ? new Uint8Array(Buffer.from(pubKeyHex.replace('0x', ''), 'hex'))
+    : new Uint8Array(33);
 
   return {
     async getAccounts() {
-      return [{
-        address,
-        pubkey: pubKey,
-        algo: 'secp256k1' as const,
-      }];
+      return [{ address, pubkey: pubKey, algo: 'secp256k1' as const }];
     },
     async signDirect() {
       throw new Error('Mock signer cannot sign transactions');
     },
   };
+}
+
+export function isVultisigVault(vault: unknown): vault is VultisigVault {
+  if (!vault || typeof vault !== 'object') return false;
+  const v = vault as Record<string, unknown>;
+  return (
+    typeof v.address === 'function' &&
+    typeof v.publicKeys === 'object' &&
+    v.publicKeys !== null &&
+    typeof (v.publicKeys as Record<string, unknown>).ecdsa === 'string' &&
+    typeof v.prepareSignDirectTx === 'function' &&
+    typeof v.extractMessageHashes === 'function' &&
+    typeof v.sign === 'function'
+  );
 }

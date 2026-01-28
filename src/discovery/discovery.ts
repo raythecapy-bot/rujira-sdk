@@ -60,6 +60,8 @@ export class RujiraDiscovery {
   private debug: boolean;
   private cache: DiscoveredContracts | null = null;
   private cosmClient: CosmWasmClient | null = null;
+  /** Pending discovery promise to prevent duplicate concurrent requests */
+  private pendingDiscovery: Promise<DiscoveredContracts> | null = null;
 
   constructor(options: DiscoveryOptions = {}) {
     const networkConfig = options.network === 'stagenet' 
@@ -86,18 +88,45 @@ export class RujiraDiscovery {
   /**
    * Discover all FIN contracts
    * 
+   * Uses pending promise pattern to prevent duplicate concurrent API requests.
+   * Multiple callers during discovery will share the same promise.
+   * 
    * @param forceRefresh - Bypass cache
    * @returns Discovered contracts
    */
   async discoverContracts(forceRefresh = false): Promise<DiscoveredContracts> {
-    // Check cache
+    // Check cache first (unless force refresh)
     if (!forceRefresh && this.cache && this.isCacheValid()) {
       this.log('Using cached contracts');
       return this.cache;
     }
 
+    // If there's already a pending discovery, wait for it instead of starting a new one
+    // This prevents duplicate concurrent API requests
+    if (this.pendingDiscovery) {
+      this.log('Discovery already in progress, waiting for existing request...');
+      return this.pendingDiscovery;
+    }
+
     this.log('Discovering contracts...');
 
+    // Start discovery and store the promise
+    this.pendingDiscovery = this.performDiscovery();
+    
+    try {
+      const result = await this.pendingDiscovery;
+      return result;
+    } finally {
+      // Clear pending promise when done (success or failure)
+      this.pendingDiscovery = null;
+    }
+  }
+
+  /**
+   * Internal discovery implementation
+   * Separated to allow pending promise pattern in discoverContracts
+   */
+  private async performDiscovery(): Promise<DiscoveredContracts> {
     try {
       // Try GraphQL first
       const contracts = await this.discoverViaGraphQL();

@@ -1,8 +1,11 @@
 node_modules/
 dist/
-*.log
 .DS_Store
+*.log
 .env
-.env.local
+.env.*
 coverage/
 .nyc_output/
+.ralph-state
+prd.json
+progress.txt

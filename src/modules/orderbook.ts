@@ -46,7 +46,7 @@ export class RujiraOrderbook {
 
   /**
    * Get the order book for a trading pair
-   * 
+   *
    * @param pairOrContract - Trading pair string or contract address
    * @param limit - Maximum entries per side (default: 50)
    */
@@ -55,31 +55,37 @@ export class RujiraOrderbook {
     limit = 50
   ): Promise<OrderBook> {
     const contractAddress = await this.resolveContract(pairOrContract);
-    
-    const response = await this.client.getOrderBook(contractAddress, limit);
-    
+
+    // Fetch order book and config in parallel
+    const [response, config] = await Promise.all([
+      this.client.getOrderBook(contractAddress, limit),
+      this.getContractConfig(contractAddress),
+    ]);
+
     // Transform response
     const bids = this.transformBookEntries(response.base, 'desc');
     const asks = this.transformBookEntries(response.quote, 'asc');
-    
-    // Calculate spread
+
+    // Calculate spread: (best_ask - best_bid) / mid_price * 100
     const bestBid = bids[0]?.price ? parseFloat(bids[0].price) : 0;
     const bestAsk = asks[0]?.price ? parseFloat(asks[0].price) : 0;
-    const spread = bestBid > 0 && bestAsk > 0
-      ? (((bestAsk - bestBid) / bestAsk) * 100).toFixed(4)
-      : '0';
+    let spread = '0';
+    if (bestBid > 0 && bestAsk > 0) {
+      const midPrice = (bestAsk + bestBid) / 2;
+      spread = (((bestAsk - bestBid) / midPrice) * 100).toFixed(4);
+    }
 
-    // Get last price (would come from recent trades)
-    const lastPrice = bids[0]?.price || asks[0]?.price || '0';
+    // Get last price from config or best bid/ask as fallback
+    const lastPrice = config.lastPrice || bids[0]?.price || asks[0]?.price || '0';
 
     return {
       pair: {
-        base: '', // Would be filled from contract config
-        quote: '',
+        base: config.base,
+        quote: config.quote,
         contractAddress,
-        tick: '0',
-        takerFee: '0.0015',
-        makerFee: '0.00075',
+        tick: config.tick || '0',
+        takerFee: config.takerFee || '0.0015',
+        makerFee: config.makerFee || '0.00075',
       },
       bids,
       asks,
@@ -87,6 +93,81 @@ export class RujiraOrderbook {
       lastPrice,
       timestamp: Date.now(),
     };
+  }
+
+  /**
+   * Get contract configuration including pair info
+   * @internal
+   */
+  private async getContractConfig(contractAddress: string): Promise<{
+    base: string;
+    quote: string;
+    tick?: string;
+    takerFee?: string;
+    makerFee?: string;
+    lastPrice?: string;
+  }> {
+    try {
+      const query: FinQueryMsg = { config: {} };
+      const response = await this.client.queryContract<{
+        denoms: { base: string; quote: string };
+        tick?: string;
+        fee?: { taker: string; maker: string };
+        last_price?: string;
+      }>(contractAddress, query);
+
+      // Convert denoms to asset format (e.g., "rune" -> "THOR.RUNE")
+      const base = this.denomToAsset(response.denoms.base);
+      const quote = this.denomToAsset(response.denoms.quote);
+
+      return {
+        base,
+        quote,
+        tick: response.tick,
+        takerFee: response.fee?.taker,
+        makerFee: response.fee?.maker,
+        lastPrice: response.last_price,
+      };
+    } catch {
+      // If config query fails, return empty values
+      return { base: '', quote: '' };
+    }
+  }
+
+  /**
+   * Convert denom to asset identifier
+   * @internal
+   */
+  private denomToAsset(denom: string): string {
+    // Common denom mappings
+    const denomMap: Record<string, string> = {
+      'rune': 'THOR.RUNE',
+      'btc-btc': 'BTC.BTC',
+      'eth-eth': 'ETH.ETH',
+      'eth-usdc-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48': 'ETH.USDC-0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48',
+      'eth-usdt-0xdac17f958d2ee523a2206206994597c13d831ec7': 'ETH.USDT-0XDAC17F958D2EE523A2206206994597C13D831EC7',
+      'gaia-atom': 'GAIA.ATOM',
+      'avax-avax': 'AVAX.AVAX',
+      'bsc-bnb': 'BSC.BNB',
+      'doge-doge': 'DOGE.DOGE',
+      'ltc-ltc': 'LTC.LTC',
+      'bch-bch': 'BCH.BCH',
+      'thor.ruji': 'THOR.RUJI',
+      'thor.tcy': 'THOR.TCY',
+    };
+
+    const normalized = denom.toLowerCase();
+    if (denomMap[normalized]) {
+      return denomMap[normalized];
+    }
+
+    // Try to convert format: "chain-symbol" -> "CHAIN.SYMBOL"
+    if (denom.includes('-')) {
+      const [chain, ...rest] = denom.split('-');
+      return `${chain.toUpperCase()}.${rest.join('-').toUpperCase()}`;
+    }
+
+    return denom.toUpperCase();
   }
 
   /**
@@ -348,21 +429,79 @@ export class RujiraOrderbook {
 
   /**
    * Transform book entries from contract response
+   * Uses string-based decimal arithmetic to avoid floating-point precision loss
    */
   private transformBookEntries(
     entries: Array<{ price: string; total: string }>,
     sortOrder: 'asc' | 'desc'
   ): OrderBookEntry[] {
-    const transformed = entries.map(e => ({
-      price: e.price,
-      amount: e.total,
-      total: (BigInt(e.price) * BigInt(e.total) / BigInt(1e8)).toString(),
-    }));
+    const transformed = entries.map((e) => {
+      // Calculate total value: price * amount using string-based decimal math
+      const total = this.multiplyDecimals(e.price, e.total);
+
+      return {
+        price: e.price,
+        amount: e.total,
+        total,
+      };
+    });
 
     return transformed.sort((a, b) => {
-      const diff = parseFloat(a.price) - parseFloat(b.price);
-      return sortOrder === 'asc' ? diff : -diff;
+      // Use string comparison for decimal sorting to avoid precision loss
+      const cmp = this.compareDecimals(a.price, b.price);
+      return sortOrder === 'asc' ? cmp : -cmp;
     });
+  }
+
+  /**
+   * Multiply two decimal strings without floating-point precision loss
+   * Returns integer string (truncated, not rounded)
+   */
+  private multiplyDecimals(a: string, b: string): string {
+    // Parse decimal parts
+    const [aInt, aFrac = ''] = a.split('.');
+    const [bInt, bFrac = ''] = b.split('.');
+    
+    // Convert to integers by removing decimal points
+    const aScaled = BigInt(aInt + aFrac);
+    const bScaled = BigInt(bInt + bFrac);
+    
+    // Total decimal places = sum of both decimal place counts
+    const totalDecimals = aFrac.length + bFrac.length;
+    
+    // Multiply scaled integers
+    const product = aScaled * bScaled;
+    
+    // Truncate to integer (remove all decimal places)
+    if (totalDecimals === 0) {
+      return product.toString();
+    }
+    
+    const divisor = BigInt(10) ** BigInt(totalDecimals);
+    return (product / divisor).toString();
+  }
+
+  /**
+   * Compare two decimal strings
+   * Returns: -1 if a < b, 0 if equal, 1 if a > b
+   */
+  private compareDecimals(a: string, b: string): number {
+    // Normalize to same decimal places for comparison
+    const [aInt, aFrac = ''] = a.split('.');
+    const [bInt, bFrac = ''] = b.split('.');
+    
+    // Pad fractions to same length
+    const maxFracLen = Math.max(aFrac.length, bFrac.length);
+    const aPadded = aFrac.padEnd(maxFracLen, '0');
+    const bPadded = bFrac.padEnd(maxFracLen, '0');
+    
+    // Convert to BigInt for comparison
+    const aScaled = BigInt(aInt + aPadded);
+    const bScaled = BigInt(bInt + bPadded);
+    
+    if (aScaled < bScaled) return -1;
+    if (aScaled > bScaled) return 1;
+    return 0;
   }
 
   /**

@@ -17,7 +17,7 @@ import {
   getNetworkConfig
 } from './config';
 import { RujiraError, RujiraErrorCode, wrapError } from './errors';
-import { RujiraSwap } from './modules/swap';
+import { RujiraSwap, type RujiraSwapOptions } from './modules/swap';
 import { RujiraOrderbook } from './modules/orderbook';
 import { RujiraAssets } from './modules/assets';
 import { RujiraDiscovery, type DiscoveryOptions } from './discovery/discovery';
@@ -42,6 +42,8 @@ export interface RujiraClientOptions {
   rpcEndpoint?: string;
   /** Enable debug logging */
   debug?: boolean;
+  /** Swap module options (including cache settings) */
+  swapOptions?: RujiraSwapOptions;
 }
 
 /**
@@ -111,7 +113,7 @@ export class RujiraClient {
     this.debug = options.debug || false;
 
     // Initialize modules
-    this.swap = new RujiraSwap(this);
+    this.swap = new RujiraSwap(this, options.swapOptions);
     this.orderbook = new RujiraOrderbook(this);
     this.assets = new RujiraAssets(this);
     this.discovery = new RujiraDiscovery({
