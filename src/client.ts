@@ -20,6 +20,8 @@ import { RujiraError, RujiraErrorCode, wrapError } from './errors';
 import { RujiraSwap, type RujiraSwapOptions } from './modules/swap';
 import { RujiraOrderbook } from './modules/orderbook';
 import { RujiraAssets } from './modules/assets';
+import { RujiraDeposit } from './modules/deposit';
+import { RujiraWithdraw } from './modules/withdraw';
 import { RujiraDiscovery, type DiscoveryOptions } from './discovery/discovery';
 import type { RujiraSigner } from './signer/types';
 import type { 
@@ -74,6 +76,12 @@ export class RujiraClient {
   /** Assets module */
   public readonly assets: RujiraAssets;
 
+  /** Deposit module for securing L1 assets */
+  public readonly deposit: RujiraDeposit;
+
+  /** Withdraw module for withdrawing secured assets to L1 */
+  public readonly withdraw: RujiraWithdraw;
+
   /** Contract discovery module */
   public readonly discovery: RujiraDiscovery;
 
@@ -116,6 +124,8 @@ export class RujiraClient {
     this.swap = new RujiraSwap(this, options.swapOptions);
     this.orderbook = new RujiraOrderbook(this);
     this.assets = new RujiraAssets(this);
+    this.deposit = new RujiraDeposit(this);
+    this.withdraw = new RujiraWithdraw(this);
     this.discovery = new RujiraDiscovery({
       network: options.network || 'mainnet',
       rpcEndpoint: this.config.rpcEndpoint,
