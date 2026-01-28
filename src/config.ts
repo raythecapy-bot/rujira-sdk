@@ -154,25 +154,27 @@ export function getNetworkConfig(network: NetworkType): RujiraConfig {
 
 /**
  * Known secured assets on Rujira
+ * Denoms use dash format as per contract spec (e.g., btc-btc not btc/btc)
  */
 export const SECURED_ASSETS: Record<string, { denom: string; decimals: number }> = {
   'THOR.RUNE': { denom: 'rune', decimals: 8 },
-  'BTC.BTC': { denom: 'btc/btc', decimals: 8 },
-  'ETH.ETH': { denom: 'eth/eth', decimals: 18 },
-  'ETH.USDC-0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48': { denom: 'eth/usdc', decimals: 6 },
-  'ETH.USDT-0XDAC17F958D2EE523A2206206994597C13D831EC7': { denom: 'eth/usdt', decimals: 6 },
-  'GAIA.ATOM': { denom: 'gaia/atom', decimals: 6 },
-  'AVAX.AVAX': { denom: 'avax/avax', decimals: 18 },
-  'BSC.BNB': { denom: 'bsc/bnb', decimals: 18 },
-  'DOGE.DOGE': { denom: 'doge/doge', decimals: 8 },
-  'LTC.LTC': { denom: 'ltc/ltc', decimals: 8 },
-  'BCH.BCH': { denom: 'bch/bch', decimals: 8 },
+  'BTC.BTC': { denom: 'btc-btc', decimals: 8 },
+  'ETH.ETH': { denom: 'eth-eth', decimals: 18 },
+  'ETH.USDC-0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48': { denom: 'eth-usdc-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', decimals: 6 },
+  'ETH.USDT-0XDAC17F958D2EE523A2206206994597C13D831EC7': { denom: 'eth-usdt-0xdac17f958d2ee523a2206206994597c13d831ec7', decimals: 6 },
+  'GAIA.ATOM': { denom: 'gaia-atom', decimals: 6 },
+  'AVAX.AVAX': { denom: 'avax-avax', decimals: 18 },
+  'BSC.BNB': { denom: 'bsc-bnb', decimals: 18 },
+  'DOGE.DOGE': { denom: 'doge-doge', decimals: 8 },
+  'LTC.LTC': { denom: 'ltc-ltc', decimals: 8 },
+  'BCH.BCH': { denom: 'bch-bch', decimals: 8 },
   'THOR.RUJI': { denom: 'thor.ruji', decimals: 8 },
   'THOR.TCY': { denom: 'thor.tcy', decimals: 8 },
 };
 
 /**
  * Get asset info from asset string
+ * Falls back to dynamic conversion for unknown assets
  */
 export function getAssetInfo(asset: string): { denom: string; decimals: number } | undefined {
   // Direct lookup
@@ -184,6 +186,14 @@ export function getAssetInfo(asset: string): { denom: string; decimals: number }
   const upper = asset.toUpperCase();
   if (SECURED_ASSETS[upper]) {
     return SECURED_ASSETS[upper];
+  }
+  
+  // Dynamic conversion for unknown assets
+  // Convert: ETH.USDC-0X... -> eth-usdc-0x...
+  if (asset.includes('.')) {
+    const denom = asset.toLowerCase().replace('.', '-');
+    // Default to 8 decimals (common for most assets)
+    return { denom, decimals: 8 };
   }
   
   return undefined;
