@@ -17,15 +17,55 @@ export class VultisigRujiraProvider implements RujiraSigner {
   private readonly vault: VultisigVault;
   private readonly chainId: string;
   private cachedAddress: string | null = null;
+  private cachedChainPubKey: Uint8Array | null = null;
 
   constructor(vault: VultisigVault, chainId = 'thorchain-1') {
     this.vault = vault;
     this.chainId = chainId;
   }
 
+  /**
+   * Get the THORChain-derived public key (not the master key!)
+   * This requires preparing a dummy tx to extract the derived key from the SDK
+   */
+  private async getChainPublicKey(): Promise<Uint8Array> {
+    if (this.cachedChainPubKey) {
+      return this.cachedChainPubKey;
+    }
+    
+    const address = await this.getAddress();
+    
+    // Prepare a dummy tx to get the chain-derived public key
+    // The SDK returns the correct derived key in keysignPayload.coin.hexPublicKey
+    const keysignPayload = await this.vault.prepareSignDirectTx({
+      chain: THORCHAIN_CONFIG.chain,
+      coin: {
+        chain: THORCHAIN_CONFIG.chain,
+        address,
+        decimals: THORCHAIN_CONFIG.decimals,
+        ticker: THORCHAIN_CONFIG.ticker,
+      },
+      // Dummy values - we just need the payload to extract the pubkey
+      bodyBytes: Buffer.from('dummy').toString('base64'),
+      authInfoBytes: Buffer.from('dummy').toString('base64'),
+      chainId: this.chainId,
+      accountNumber: '0',
+    });
+    
+    const hexPubKey = (keysignPayload as any).coin?.hexPublicKey;
+    if (!hexPubKey) {
+      // Fallback to master key (will likely fail on broadcast)
+      console.warn('VultisigRujiraProvider: Could not get chain-derived pubkey, using master key');
+      return this.hexToBytes(this.vault.publicKeys.ecdsa);
+    }
+    
+    this.cachedChainPubKey = this.hexToBytes(hexPubKey);
+    return this.cachedChainPubKey;
+  }
+
   async getAccounts(): Promise<readonly AccountData[]> {
     const address = await this.getAddress();
-    const pubkey = this.getPublicKeyBytes();
+    const pubkey = await this.getChainPublicKey();
     return [{ address, pubkey, algo: 'secp256k1' }];
   }
 
@@ -59,10 +99,16 @@ export class VultisigRujiraProvider implements RujiraSigner {
       messageHashes,
     });
 
-    // Validate signature format before using
-    this.validateSignature(signature);
+    // Normalize signature (convert DER to raw r+s if needed)
+    const normalizedSig = this.normalizeSignature(signature);
 
-    const pubKey = this.getPublicKeyBytes();
+    // Use the chain-derived public key from keysignPayload, NOT the master key
+    // The keysignPayload.coin.hexPublicKey contains the THORChain-derived key
+    const coinPubKey = (keysignPayload as any).coin?.hexPublicKey;
+    const pubKey = coinPubKey 
+      ? this.hexToBytes(coinPubKey)
+      : this.getPublicKeyBytes(); // Fallback to master key (will fail on THORChain)
+    
     return {
       signed: signDoc,
       signature: {
@@ -70,16 +116,60 @@ export class VultisigRujiraProvider implements RujiraSigner {
           type: 'tendermint/PubKeySecp256k1',
           value: Buffer.from(pubKey).toString('base64'),
         },
-        signature: this.hexToBase64(signature.signature),
+        signature: this.hexToBase64(normalizedSig),
       },
     };
   }
 
   /**
-   * Validate signature format and length
-   * @throws Error if signature is malformed
+   * Convert DER signature to raw r+s format (64 bytes)
+   * DER format: 0x30 [total-len] 0x02 [r-len] [r] 0x02 [s-len] [s]
    */
-  private validateSignature(signature: VultisigSignature): void {
+  private derToRaw(derHex: string): string {
+    const der = this.hexToBytes(derHex);
+    
+    // Check DER prefix
+    if (der[0] !== 0x30) {
+      // Not DER format, assume it's already raw
+      return derHex;
+    }
+    
+    let offset = 2; // Skip 0x30 and length byte
+    
+    // Parse r
+    if (der[offset] !== 0x02) throw new Error('Invalid DER: expected 0x02 for r');
+    offset++;
+    const rLen = der[offset++];
+    let r = der.slice(offset, offset + rLen);
+    offset += rLen;
+    
+    // Parse s
+    if (der[offset] !== 0x02) throw new Error('Invalid DER: expected 0x02 for s');
+    offset++;
+    const sLen = der[offset++];
+    let s = der.slice(offset, offset + sLen);
+    
+    // Remove leading zeros (DER uses variable length, we need fixed 32 bytes each)
+    while (r.length > 32 && r[0] === 0) r = r.slice(1);
+    while (s.length > 32 && s[0] === 0) s = s.slice(1);
+    
+    // Pad to 32 bytes if needed
+    while (r.length < 32) r = new Uint8Array([0, ...r]);
+    while (s.length < 32) s = new Uint8Array([0, ...s]);
+    
+    // Combine r + s (64 bytes total)
+    const raw = new Uint8Array(64);
+    raw.set(r, 0);
+    raw.set(s, 32);
+    
+    return Buffer.from(raw).toString('hex');
+  }
+
+  /**
+   * Validate and normalize signature format
+   * Accepts DER or raw format, returns raw r+s format
+   */
+  private normalizeSignature(signature: VultisigSignature): string {
     if (!signature || typeof signature !== 'object') {
       throw new Error('Invalid signature: expected object, got ' + typeof signature);
     }
@@ -88,7 +178,7 @@ export class VultisigRujiraProvider implements RujiraSigner {
       throw new Error('Invalid signature: missing or invalid signature field');
     }
 
-    const sig = signature.signature;
+    let sig = signature.signature;
     
     // Check hex format (with optional 0x prefix)
     const hexRegex = /^(0x)?[0-9a-fA-F]+$/;
@@ -96,16 +186,23 @@ export class VultisigRujiraProvider implements RujiraSigner {
       throw new Error('Invalid signature format: expected hex string');
     }
 
-    // Remove 0x prefix for length check
-    const cleanSig = sig.startsWith('0x') ? sig.slice(2) : sig;
+    // Remove 0x prefix
+    sig = sig.startsWith('0x') ? sig.slice(2) : sig;
     
-    // ECDSA secp256k1 signatures are 64 bytes (128 hex chars) for r+s
-    // or 65 bytes (130 hex chars) if v (recovery id) is included
-    if (cleanSig.length !== 128 && cleanSig.length !== 130) {
+    // Convert DER to raw if needed
+    if (sig.length > 130) {
+      sig = this.derToRaw(sig);
+    }
+    
+    // Validate final length
+    if (sig.length !== 128 && sig.length !== 130) {
       throw new Error(
-        `Invalid signature length: expected 128 or 130 hex chars (64-65 bytes), got ${cleanSig.length} chars`
+        `Invalid signature length: expected 128 or 130 hex chars, got ${sig.length}`
       );
     }
+    
+    // Return just r+s (128 chars), strip recovery byte if present
+    return sig.slice(0, 128);
   }
 
   async getAddress(): Promise<string> {
