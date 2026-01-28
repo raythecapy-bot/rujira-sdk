@@ -42,7 +42,7 @@ export { RujiraAssets } from './modules/assets';
 
 // Signer exports (for Vultisig integration)
 export { VultisigRujiraProvider } from './signer/vultisig-provider';
-export type { RujiraSigner } from './signer/types';
+export type { RujiraSigner, VultisigVault } from './signer/types';
 
 // Utility exports
 export * from './utils/format';
